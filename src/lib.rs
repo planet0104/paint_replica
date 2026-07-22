@@ -3,6 +3,8 @@
 //! CPU-only drawing: load `paper/*.dat` and `grnd/A-*.pcx` assets, stamp strokes
 //! onto an RGBA buffer. No GUI dependency required.
 //!
+//! Optional [`feature = "gpu"`] adds [`GpuPainter`] for GPU-resident offscreen canvases.
+//!
 //! # Quick start
 //!
 //! ```no_run
@@ -29,6 +31,12 @@ pub use canvas::{Canvas, Point};
 pub use cvid::{decompress_cvid_file, BgrTexture};
 pub use painter::{Brush, Painter, Rgb};
 
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
+#[cfg(feature = "gpu")]
+pub use gpu::{GpuCanvas, GpuContext, GpuPainter, GPU_REQUIRED_FEATURES};
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone)]
@@ -36,6 +44,7 @@ pub enum Error {
     Io(String),
     Decode(String),
     MissingAsset(String),
+    Gpu(String),
 }
 
 impl std::fmt::Display for Error {
@@ -44,6 +53,7 @@ impl std::fmt::Display for Error {
             Error::Io(e) => write!(f, "io error: {e}"),
             Error::Decode(e) => write!(f, "decode error: {e}"),
             Error::MissingAsset(e) => write!(f, "missing asset: {e}"),
+            Error::Gpu(e) => write!(f, "gpu error: {e}"),
         }
     }
 }

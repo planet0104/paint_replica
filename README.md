@@ -7,6 +7,7 @@ Rust 库：复刻金山画王（NEWPAINT.EXE）的铅笔 / 画笔 / 粉笔绘制
 - 直接加载原版 `paper/*.dat` 与 `grnd/A-*.pcx` 资源
 - 内置 cvid (Cinepak) 解码器，不依赖 ZGDI.DLL
 - 纯 CPU 绘制（戳图 + 纸纹采样 + 混合）
+- 可选 **GPU 后端**（`feature = "gpu"`）：compute shader 离屏绘制，demo 可零 readback 直显
 - 资源已内置在 `assets/`，可独立编译运行
 
 ## 作为库使用
@@ -87,17 +88,91 @@ painter.canvas().height();
 cargo run --example offscreen
 ```
 
+### GPU 后端（可选）
+
+启用 `gpu` feature 后，可使用 [`GpuPainter`] 在 GPU 离屏纹理上绘制，API 与 CPU 版基本一致：
+
+```rust
+use paint_replica::{Brush, GpuPainter, Point, Rgb, ToolKind};
+
+fn main() -> paint_replica::Result<()> {
+    let mut gpu = GpuPainter::new(640, 480)?;
+
+    gpu.set_brush(Brush::pencil(0));
+    gpu.begin_batch();
+    gpu.stroke(Point::new(20.0, 20.0), Point::new(400.0, 300.0));
+    gpu.end_batch();
+
+    let rgba = gpu.read_rgba()?; // 可选 readback
+    let _ = rgba;
+    Ok(())
+}
+```
+
+| 类型 | 说明 |
+|------|------|
+| `GpuPainter` | GPU 离屏绘制入口 |
+| `GpuContext` | 共享 wgpu device / queue |
+| `GpuCanvas` | GPU RGBA storage 纹理 |
+
+额外方法：`begin_batch()` / `end_batch()`、`flush()`、`canvas_texture_view()`（供 egui 原生纹理注册）、`pending_dispatch_count()`。
+
+GPU 离屏示例与 benchmark：
+
+```powershell
+cargo run --example gpu_offscreen --features gpu
+cargo run --example gpu_benchmark --features gpu --release
+# 或使用根目录脚本
+gpu_benchmark.cmd
+```
+
+[`GpuPainter`]: https://docs.rs/paint_replica/latest/paint_replica/struct.GpuPainter.html
+
 ## 交互演示（可选）
 
 启用 `demo` feature 运行 egui 窗口：
 
 ```powershell
 cargo run --features demo --release
-# 或指定磁盘资源目录（可选）
+# GPU 后端（复用 eframe wgpu，画布零 readback 直显）
+cargo run --features "demo,gpu" --release
+# 或使用根目录脚本
+gpu_demo.cmd
+# 指定磁盘资源目录（仅 CPU 模式有效）
 cargo run --features demo --release -- "D:\path\to\assets"
 ```
 
 ![Paint Replica 交互演示](ScreenShot.png)
+
+GPU 模式下侧栏会显示实际显卡名称（如 `NVIDIA GeForce RTX 4060 Laptop GPU`）。
+
+## GPU 性能参考
+
+在 **640×480** 画布、**粉笔**工具、`scale = 0.32` 下，对 **10,000 条**长短不一的笔画（约 **648,576** 个 stamp）批量绘制：
+
+**测试环境**：NVIDIA GeForce RTX 4060 Laptop GPU，`cargo run --example gpu_benchmark --features gpu --release`
+
+| 阶段 | Dispatch 数 | GPU flush |
+|------|-------------|-----------|
+| 每 stamp 一次 pass（早期） | ~648,576 | ~9,262 ms |
+| 每笔一次 pass | 10,000 | ~350 ms |
+| 短笔画合并 + shader 优化（当前） | **2,231** | **~80 ms** |
+
+当前 benchmark 典型输出：
+
+```
+Stamps (estimated): 648576
+Planned dispatches: 2231
+GPU flush: ~80 ms
+Total draw (queue + flush): ~82 ms
+Readback: ~1300 ms   ← 仅 read_rgba() 时发生，demo GPU 模式不走此路径
+```
+
+说明：
+
+- **绘制**（queue + flush）与 **readback** 分离；交互 demo 注册原生 GPU 纹理，实时绘制不触发 readback。
+- 短笔画通过 bbox 贪心合并为 batch dispatch（最多 64 笔 / 256×256 像素块）；批内仍串行 stamp，保证混合顺序正确。
+- shader 内每像素只采样一次 paper，grnd 双线性插值复用 4 次 `textureLoad`。
 
 ## 功能概览（demo）
 
@@ -124,15 +199,23 @@ paint_replica/
 │   ├── paper/              # paper1.dat … paper15.dat
 │   └── grnd/               # A-01.pcx … A-11.pcx
 ├── examples/
-│   └── offscreen.rs        # 无 GUI 离屏绘制示例
+│   ├── offscreen.rs        # 无 GUI 离屏绘制（CPU）
+│   ├── gpu_offscreen.rs    # GPU 离屏绘制（feature gpu）
+│   └── gpu_benchmark.rs    # GPU 批量绘制 benchmark
 ├── src/
 │   ├── lib.rs              # 库入口
 │   ├── painter.rs          # Painter / Brush / Rgb
 │   ├── assets.rs           # AssetLibrary / ToolKind
 │   ├── canvas.rs           # 离屏 Canvas / Point
 │   ├── cvid.rs             # cvid 解码
+│   ├── gpu/                # GPU 后端（feature gpu）
+│   │   ├── painter.rs      # GpuPainter
+│   │   ├── stroke.wgsl     # compute shader
+│   │   └── ...
 │   └── bin/
 │       └── demo.rs         # egui 演示（feature demo）
+├── gpu_demo.cmd            # demo + gpu 快捷启动
+├── gpu_benchmark.cmd       # GPU benchmark 快捷启动
 ├── Cargo.toml
 └── README.md
 ```
@@ -146,7 +229,8 @@ grnd/A-XX    ──► 颗粒戳图，决定笔触形状
 ```
 
 - **混合**：source-over，`(src×opacity + dst×(255−opacity)) / 255`
-- **显示**：库本身不上屏；demo 通过 egui/wgpu 贴图显示
+- **CPU**：逐 stamp 在 `canvas.rs` 中 read-modify-write
+- **GPU**：compute shader 按 batch 并行像素、串行 stamp；demo 通过 egui/wgpu 原生纹理直显
 
 ---
 
@@ -212,6 +296,7 @@ Copy-Item "D:\金山画王\grnd\A-*.pcx" "paint_replica\assets\grnd\"
 |------|------|
 | 库（默认） | 仅 `std` |
 | demo | `eframe` / `egui` 0.31（optional） |
+| gpu | `wgpu` 24、`pollster`、`bytemuck`（optional） |
 
 ## License
 

@@ -22,10 +22,24 @@ required-features = ["demo"]
 name = "offscreen"
 path = "examples/offscreen.rs"
 
+[[example]]
+name = "gpu_offscreen"
+path = "examples/gpu_offscreen.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "gpu_benchmark"
+path = "examples/gpu_benchmark.rs"
+required-features = ["gpu"]
+
 [features]
 default = []
 demo = ["dep:eframe", "dep:egui"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "eframe?/wgpu"]
 
 [dependencies]
 eframe = { version = "0.31", optional = true }
 egui = { version = "0.31", optional = true }
+wgpu = { version = "24", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", optional = true, features = ["derive"] }

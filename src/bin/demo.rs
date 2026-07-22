@@ -47,8 +47,13 @@ mod fonts {
 }
 
 use eframe::egui;
-use paint_replica::{Brush, Painter, Point, Rgb, ToolKind};
-use std::path::PathBuf;
+use paint_replica::{Brush, Point, Rgb, ToolKind};
+
+#[cfg(not(feature = "gpu"))]
+use paint_replica::Painter;
+
+#[cfg(feature = "gpu")]
+use paint_replica::{GpuContext, GpuPainter};
 
 const CANVAS_W: u32 = 640;
 const CANVAS_H: u32 = 480;
@@ -66,6 +71,7 @@ fn rgba_to_color_image(width: u32, height: u32, rgba: &[u8]) -> egui::ColorImage
     }
 }
 
+#[cfg(not(feature = "gpu"))]
 struct PaintApp {
     painter: Painter,
     texture: Option<egui::TextureHandle>,
@@ -75,6 +81,18 @@ struct PaintApp {
     last_pos: Option<Point>,
 }
 
+#[cfg(feature = "gpu")]
+struct PaintApp {
+    painter: GpuPainter,
+    canvas_texture: egui::TextureId,
+    paper_preview: Option<egui::TextureHandle>,
+    paper_preview_for: Option<usize>,
+    color: egui::Color32,
+    last_pos: Option<Point>,
+    gpu_name: String,
+}
+
+#[cfg(not(feature = "gpu"))]
 impl PaintApp {
     fn new(painter: Painter) -> Self {
         Self {
@@ -87,7 +105,19 @@ impl PaintApp {
         }
     }
 
-    fn refresh_texture(&mut self, ctx: &egui::Context) {
+    fn backend_label(&self) -> &'static str {
+        "CPU"
+    }
+
+    fn resource_label(&self) -> String {
+        if self.painter.assets().is_embedded() {
+            "内置".to_owned()
+        } else {
+            self.painter.assets().root.display().to_string()
+        }
+    }
+
+    fn refresh_canvas(&mut self, ctx: &egui::Context) {
         let canvas = self.painter.canvas();
         let image = rgba_to_color_image(canvas.width(), canvas.height(), canvas.rgba_bytes());
         match &mut self.texture {
@@ -102,6 +132,52 @@ impl PaintApp {
         }
     }
 
+    fn draw_canvas(&self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let tex = self.texture.as_ref().unwrap();
+        ui.painter().image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl PaintApp {
+    fn new(painter: GpuPainter, canvas_texture: egui::TextureId, gpu_name: String) -> Self {
+        Self {
+            painter,
+            canvas_texture,
+            paper_preview: None,
+            paper_preview_for: None,
+            color: egui::Color32::BLACK,
+            last_pos: None,
+            gpu_name,
+        }
+    }
+
+    fn backend_label(&self) -> &'static str {
+        "GPU"
+    }
+
+    fn resource_label(&self) -> String {
+        format!("内置 / {}", self.gpu_name)
+    }
+
+    fn refresh_canvas(&mut self, _ctx: &egui::Context) {}
+
+    fn draw_canvas(&self, ui: &mut egui::Ui, rect: egui::Rect) {
+        ui.painter().image(
+            self.canvas_texture,
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+}
+
+impl PaintApp {
     fn refresh_paper_preview(&mut self, ctx: &egui::Context) {
         let index = self.painter.brush().paper_index;
         if self.paper_preview_for == Some(index) {
@@ -172,14 +248,8 @@ impl eframe::App for PaintApp {
             .default_width(240.0)
             .show(ctx, |ui| {
                 ui.heading("金山画王 材质复刻");
-                ui.label(format!(
-                    "资源: {}",
-                    if self.painter.assets().is_embedded() {
-                        "内置".to_owned()
-                    } else {
-                        self.painter.assets().root.display().to_string()
-                    }
-                ));
+                ui.label(format!("后端: {}", self.backend_label()));
+                ui.label(format!("资源: {}", self.resource_label()));
                 ui.separator();
 
                 ui.label("工具");
@@ -233,18 +303,11 @@ impl eframe::App for PaintApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            self.refresh_texture(ctx);
+            self.refresh_canvas(ctx);
 
-            let tex = self.texture.as_ref().unwrap();
             let tex_size = egui::vec2(CANVAS_W as f32, CANVAS_H as f32);
-
             let (rect, response) = ui.allocate_exact_size(tex_size, egui::Sense::drag());
-            ui.painter().image(
-                tex.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
+            self.draw_canvas(ui, rect);
 
             if let Some(pointer) = response.interact_pointer_pos() {
                 let local = Point::new(pointer.x - rect.min.x, pointer.y - rect.min.y);
@@ -256,6 +319,7 @@ impl eframe::App for PaintApp {
                         self.painter.dot(local.x, local.y);
                     }
                     self.last_pos = Some(local);
+                    ctx.request_repaint();
                 }
             }
 
@@ -267,16 +331,10 @@ impl eframe::App for PaintApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let painter = if let Some(root) = std::env::args().nth(1).map(PathBuf::from) {
-        Painter::from_path(&root, CANVAS_W, CANVAS_H).unwrap_or_else(|e| {
-            eprintln!("Failed to load assets from {}: {e}", root.display());
-            eprintln!("Usage: paint_replica [path/to/assets]");
-            std::process::exit(1);
-        })
-    } else {
-        Painter::new(CANVAS_W, CANVAS_H).expect("embedded assets")
-    };
+    #[cfg(feature = "gpu")]
+    let options = gpu_native_options();
 
+    #[cfg(not(feature = "gpu"))]
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 720.0])
@@ -287,9 +345,83 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "paint_replica",
         options,
-        Box::new(move |cc| {
+        Box::new(|cc| {
             fonts::setup_chinese_fonts(&cc.egui_ctx);
-            Ok(Box::new(PaintApp::new(painter)))
+
+            #[cfg(feature = "gpu")]
+            {
+                let render_state = cc
+                    .wgpu_render_state
+                    .as_ref()
+                    .expect("eframe wgpu render state");
+                let gpu_ctx = GpuContext::from_parts(
+                    render_state.device.clone(),
+                    render_state.queue.clone(),
+                    render_state.adapter.clone(),
+                );
+                let gpu_name = gpu_ctx.adapter_label();
+                let painter =
+                    GpuPainter::with_context(gpu_ctx, CANVAS_W, CANVAS_H).expect("gpu painter");
+                let canvas_texture = render_state.renderer.write().register_native_texture(
+                    &render_state.device,
+                    painter.canvas_texture_view(),
+                    wgpu::FilterMode::Nearest,
+                );
+                return Ok(Box::new(PaintApp::new(painter, canvas_texture, gpu_name)));
+            }
+
+            #[cfg(not(feature = "gpu"))]
+            {
+                use paint_replica::Painter;
+                use std::path::PathBuf;
+
+                let painter = if let Some(root) = std::env::args().nth(1).map(PathBuf::from) {
+                    Painter::from_path(&root, CANVAS_W, CANVAS_H).unwrap_or_else(|e| {
+                        eprintln!("Failed to load assets from {}: {e}", root.display());
+                        eprintln!("Usage: paint_replica [path/to/assets]");
+                        std::process::exit(1);
+                    })
+                } else {
+                    Painter::new(CANVAS_W, CANVAS_H).expect("embedded assets")
+                };
+                Ok(Box::new(PaintApp::new(painter)))
+            }
         }),
     )
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_native_options() -> eframe::NativeOptions {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    use paint_replica::GPU_REQUIRED_FEATURES;
+    use std::sync::Arc;
+
+    let mut wgpu_options = WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
+        setup.device_descriptor = Arc::new(|adapter| {
+            let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+                wgpu::Limits::downlevel_webgl2_defaults()
+            } else {
+                wgpu::Limits::default()
+            };
+            wgpu::DeviceDescriptor {
+                label: Some("egui wgpu device"),
+                required_features: GPU_REQUIRED_FEATURES,
+                required_limits: wgpu::Limits {
+                    max_texture_dimension_2d: 8192,
+                    ..base_limits
+                },
+                memory_hints: wgpu::MemoryHints::default(),
+            }
+        });
+    }
+
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([960.0, 720.0])
+            .with_title("Paint Replica - 金山画王材质 (GPU)"),
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
+        ..Default::default()
+    }
 }

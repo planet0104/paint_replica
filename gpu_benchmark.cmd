@@ -1,0 +1,1 @@
+cargo run --example gpu_benchmark --features gpu --release
