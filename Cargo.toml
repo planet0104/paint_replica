@@ -1,0 +1,30 @@
+[package]
+name = "paint_replica"
+version = "0.1.0"
+edition = "2021"
+description = "Offscreen Kingsoft Paint-style brush and paper material renderer (CPU)"
+license = "MIT"
+readme = "README.md"
+keywords = ["paint", "canvas", "brush", "texture", "kingsoft"]
+categories = ["graphics", "rendering"]
+
+[lib]
+name = "paint_replica"
+path = "src/lib.rs"
+
+[[bin]]
+name = "paint_replica"
+path = "src/bin/demo.rs"
+required-features = ["demo"]
+
+[[example]]
+name = "offscreen"
+path = "examples/offscreen.rs"
+
+[features]
+default = []
+demo = ["dep:eframe", "dep:egui"]
+
+[dependencies]
+eframe = { version = "0.31", optional = true }
+egui = { version = "0.31", optional = true }
