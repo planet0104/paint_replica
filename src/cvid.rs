@@ -333,17 +333,11 @@ pub fn decompress_cvid_file(data: &[u8]) -> Result<BgrTexture, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn decompress_paper1() {
-        let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        path.push("assets/paper/paper1.dat");
-        if !path.exists() {
-            return;
-        }
-        let data = std::fs::read(path).unwrap();
-        let tex = decompress_cvid_file(&data).unwrap();
+        let data = include_bytes!("../assets/paper/paper1.dat");
+        let tex = decompress_cvid_file(data).unwrap();
         assert_eq!(tex.width, 128);
         assert_eq!(tex.height, 128);
         assert_eq!(tex.pixels.len(), 128 * 128 * 3);

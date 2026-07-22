@@ -64,7 +64,12 @@ pub struct Painter {
 }
 
 impl Painter {
-    pub fn new(assets: AssetLibrary, width: u32, height: u32) -> Self {
+    /// Create a painter with built-in embedded textures.
+    pub fn new(width: u32, height: u32) -> crate::Result<Self> {
+        Ok(Self::with_assets(AssetLibrary::embedded()?, width, height))
+    }
+
+    pub fn with_assets(assets: AssetLibrary, width: u32, height: u32) -> Self {
         Self {
             assets,
             canvas: Canvas::new_white(width, height),
@@ -73,7 +78,7 @@ impl Painter {
     }
 
     pub fn from_path(root: impl AsRef<std::path::Path>, width: u32, height: u32) -> crate::Result<Self> {
-        Ok(Self::new(AssetLibrary::load(root)?, width, height))
+        Ok(Self::with_assets(AssetLibrary::load(root)?, width, height))
     }
 
     pub fn assets(&self) -> &AssetLibrary {

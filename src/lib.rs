@@ -6,10 +6,9 @@
 //! # Quick start
 //!
 //! ```no_run
-//! use paint_replica::{AssetLibrary, Brush, Painter, Point, Rgb, ToolKind};
+//! use paint_replica::{Brush, Painter, Point, Rgb, ToolKind};
 //!
-//! let assets = AssetLibrary::load("assets").expect("load assets");
-//! let mut painter = Painter::new(assets, 640, 480);
+//! let mut painter = Painter::new(640, 480).expect("create painter");
 //! painter.set_brush(Brush {
 //!     tool: ToolKind::Pencil,
 //!     paper_index: 0,

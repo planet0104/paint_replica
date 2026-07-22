@@ -55,10 +55,6 @@ const CANVAS_H: u32 = 480;
 const PAPER_PREVIEW_W: u32 = 200;
 const PAPER_PREVIEW_H: u32 = 28;
 
-fn default_asset_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets")
-}
-
 fn rgba_to_color_image(width: u32, height: u32, rgba: &[u8]) -> egui::ColorImage {
     let pixels = rgba
         .chunks_exact(4)
@@ -178,7 +174,11 @@ impl eframe::App for PaintApp {
                 ui.heading("金山画王 材质复刻");
                 ui.label(format!(
                     "资源: {}",
-                    self.painter.assets().root.display()
+                    if self.painter.assets().is_embedded() {
+                        "内置".to_owned()
+                    } else {
+                        self.painter.assets().root.display().to_string()
+                    }
                 ));
                 ui.separator();
 
@@ -267,16 +267,15 @@ impl eframe::App for PaintApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let root = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(default_asset_root);
-
-    let painter = Painter::from_path(&root, CANVAS_W, CANVAS_H).unwrap_or_else(|e| {
-        eprintln!("Failed to load assets from {}: {e}", root.display());
-        eprintln!("Usage: paint_replica [path/to/assets]");
-        std::process::exit(1);
-    });
+    let painter = if let Some(root) = std::env::args().nth(1).map(PathBuf::from) {
+        Painter::from_path(&root, CANVAS_W, CANVAS_H).unwrap_or_else(|e| {
+            eprintln!("Failed to load assets from {}: {e}", root.display());
+            eprintln!("Usage: paint_replica [path/to/assets]");
+            std::process::exit(1);
+        })
+    } else {
+        Painter::new(CANVAS_W, CANVAS_H).expect("embedded assets")
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

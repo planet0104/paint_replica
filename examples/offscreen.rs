@@ -8,8 +8,7 @@ use paint_replica::{Brush, Painter, Point, Rgb, ToolKind};
 use std::path::PathBuf;
 
 fn main() {
-    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
-    let mut painter = Painter::from_path(&assets, 640, 480).expect("load assets");
+    let mut painter = Painter::new(640, 480).expect("create painter");
 
     for (tool, color, from, to) in [
         (

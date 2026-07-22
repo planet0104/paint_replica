@@ -53,7 +53,23 @@ pub struct AssetLibrary {
     pub grnds: Vec<BgrTexture>,
 }
 
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
+}
+
 impl AssetLibrary {
+    /// Load built-in textures compiled into the library.
+    pub fn embedded() -> Result<Self> {
+        let papers = decode_textures(embedded::PAPERS)?;
+        let grnds = decode_textures(embedded::GRNDS)?;
+        Ok(Self {
+            root: PathBuf::new(),
+            papers,
+            grnds,
+        })
+    }
+
+    /// Load textures from a directory on disk (`paper/` + `grnd/`).
     pub fn load(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let paper_dir = root.join("paper");
@@ -82,37 +98,34 @@ impl AssetLibrary {
             .collect();
         paper_files.sort_by_key(|e| e.path());
 
-        let mut papers = Vec::new();
+        let mut paper_bytes = Vec::new();
         for entry in paper_files {
-            let data = std::fs::read(entry.path()).map_err(|e| Error::Io(e.to_string()))?;
-            papers.push(
-                crate::cvid::decompress_cvid_file(&data)
-                    .map_err(Error::Decode)?,
-            );
+            paper_bytes.push(std::fs::read(entry.path()).map_err(|e| Error::Io(e.to_string()))?);
         }
 
-        let mut grnds = Vec::new();
+        let mut grnd_bytes = Vec::new();
         for i in 1..=11 {
             let path = grnd_dir.join(format!("A-{i:02}.pcx"));
             if !path.exists() {
                 return Err(Error::MissingAsset(format!("missing {}", path.display())));
             }
-            let data = std::fs::read(&path).map_err(|e| Error::Io(e.to_string()))?;
-            grnds.push(
-                crate::cvid::decompress_cvid_file(&data)
-                    .map_err(Error::Decode)?,
-            );
+            grnd_bytes.push(std::fs::read(&path).map_err(|e| Error::Io(e.to_string()))?);
         }
 
-        if papers.is_empty() {
-            return Err(Error::MissingAsset("no paper/*.dat loaded".into()));
-        }
+        let paper_refs: Vec<&[u8]> = paper_bytes.iter().map(|b| b.as_slice()).collect();
+        let grnd_refs: Vec<&[u8]> = grnd_bytes.iter().map(|b| b.as_slice()).collect();
+        let papers = decode_textures(&paper_refs)?;
+        let grnds = decode_textures(&grnd_refs)?;
 
         Ok(Self {
             root,
             papers,
             grnds,
         })
+    }
+
+    pub fn is_embedded(&self) -> bool {
+        self.root.as_os_str().is_empty()
     }
 
     pub fn paper_count(&self) -> usize {
@@ -127,4 +140,14 @@ impl AssetLibrary {
         let idx = (tool.grnd_index() as usize).saturating_sub(1);
         &self.grnds[idx.min(self.grnds.len() - 1)]
     }
+}
+
+fn decode_textures(blobs: &[&[u8]]) -> Result<Vec<BgrTexture>> {
+    if blobs.is_empty() {
+        return Err(Error::MissingAsset("no textures loaded".into()));
+    }
+    blobs
+        .iter()
+        .map(|data| crate::cvid::decompress_cvid_file(data).map_err(Error::Decode))
+        .collect()
 }

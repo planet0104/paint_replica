@@ -93,9 +93,11 @@ cargo run --example offscreen
 
 ```powershell
 cargo run --features demo --release
-# 或
+# 或指定磁盘资源目录（可选）
 cargo run --features demo --release -- "D:\path\to\assets"
 ```
+
+![Paint Replica 交互演示](ScreenShot.png)
 
 ## 功能概览（demo）
 
