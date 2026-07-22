@@ -2,12 +2,13 @@ use crate::assets::{AssetLibrary, ToolKind};
 use crate::canvas::Point;
 use crate::gpu::canvas::GpuCanvas;
 use crate::gpu::context::GpuContext;
+use crate::gpu::error_pipeline::ErrorPipeline;
 use crate::gpu::pipeline::{
     BatchParams, GpuStrokeRecord, StrokePipeline, MAX_BATCH_PIXELS, MAX_STROKES_PER_DISPATCH,
 };
 use crate::gpu::textures::GpuAssetTextures;
 use crate::painter::Brush;
-use crate::{Result};
+use crate::{Error, Result};
 
 struct BrushGeometry {
     half_w: f32,
@@ -52,6 +53,7 @@ pub struct GpuPainter {
     pending: Vec<PendingStroke>,
     batch_depth: u32,
     last_dispatch_count: usize,
+    error_pipeline: Option<ErrorPipeline>,
 }
 
 impl GpuPainter {
@@ -90,6 +92,7 @@ impl GpuPainter {
             pending: Vec::new(),
             batch_depth: 0,
             last_dispatch_count: 0,
+            error_pipeline: None,
         })
     }
 
@@ -278,6 +281,45 @@ impl GpuPainter {
         let _ = self.flush();
         self.canvas
             .read_rgba(&self.context.device, &self.context.queue)
+    }
+
+    /// Upload target RGB and per-pixel guide buffers for GPU-side weighted SAD.
+    pub fn set_weighted_error_reference(
+        &mut self,
+        target_rgb: &[u8],
+        weights: &[u8],
+        edge: &[f32],
+    ) -> Result<()> {
+        self.error_pipeline = Some(ErrorPipeline::new(
+            &self.context.device,
+            &self.context.queue,
+            &self.canvas.view,
+            self.canvas.width,
+            self.canvas.height,
+            target_rgb,
+            weights,
+            edge,
+        )?);
+        Ok(())
+    }
+
+    /// Compute weighted SAD on GPU after the canvas has been flushed.
+    pub fn weighted_error(&mut self, gen: u64, edge_phase_gens: u64) -> Result<u64> {
+        let _ = self.flush();
+        let pipeline = self.error_pipeline.as_ref().ok_or_else(|| {
+            Error::Gpu(
+                "weighted error reference not configured; call set_weighted_error_reference"
+                    .into(),
+            )
+        })?;
+        pipeline.dispatch(
+            &self.context.device,
+            &self.context.queue,
+            self.canvas.width,
+            self.canvas.height,
+            gen,
+            edge_phase_gens,
+        )
     }
 
     fn enqueue_stroke(&mut self, from: Point, to: Point) {
