@@ -202,10 +202,21 @@ impl GpuPainter {
         }
     }
 
-    pub fn paper_preview_rgba(&self, width: u32, height: u32) -> Vec<u8> {
+    /// RGBA tiled preview for paper at `paper_index` (does not change the active brush).
+    pub fn paper_preview_rgba_at(
+        &self,
+        paper_index: usize,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
         self.cpu_assets
-            .paper(self.brush.paper_index)
+            .paper(paper_index)
             .tiled_rgba_strip(width, height)
+    }
+
+    /// RGBA preview strip for the currently selected paper (tiled texture).
+    pub fn paper_preview_rgba(&self, width: u32, height: u32) -> Vec<u8> {
+        self.paper_preview_rgba_at(self.brush.paper_index, width, height)
     }
 
     pub fn flush(&mut self) -> usize {

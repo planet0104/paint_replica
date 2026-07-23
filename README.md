@@ -74,7 +74,8 @@ painter.clear();
 painter.set_paper_index(0);
 painter.next_paper();
 painter.paper_count();
-painter.paper_preview_rgba(strip_w, strip_h); // 预览条 RGBA
+painter.paper_preview_rgba(strip_w, strip_h);           // 当前纸纹
+painter.paper_preview_rgba_at(index, strip_w, strip_h); // 指定纸纹，不改笔刷
 
 // 读取像素
 painter.canvas().rgba_bytes();
@@ -87,6 +88,52 @@ painter.canvas().height();
 ```powershell
 cargo run --example offscreen
 ```
+
+### 纸质预览图
+
+纸纹资源（`paper1.dat` … `paper15.dat`）解码后为可平铺的小块 BGR 纹理（常见 128×128）。UI 里展示的「纸张预览条」并不是单独的图片文件，而是运行时把纸纹**按 `(x % tex_w, y % tex_h)` 平铺**到指定尺寸，再输出 **RGBA 字节**供上传纹理。
+
+**获取方式（CPU / GPU 相同）：**
+
+| 方法 | 说明 |
+|------|------|
+| `paper_preview_rgba(w, h)` | 当前选中纸纹（`brush.paper_index`） |
+| `paper_preview_rgba_at(index, w, h)` | 指定 index，**不切换**当前笔刷 |
+| `assets().paper(index).tiled_rgba_strip(w, h)` | 仅 CPU `Painter`，底层等价 |
+
+返回值：`Vec<u8>`，长度 = `w * h * 4`，行优先 RGBA，alpha 恒为 255。
+
+**推荐尺寸：**
+
+| 用途 | 尺寸 | 说明 |
+|------|------|------|
+| 侧栏扁长预览条（demo） | **200 × 28** | 接近原版画王比例 |
+| 网格缩略图 | **64 × 64** | 15 种纸纹选择器 |
+| 大图预览 | 128 × 128 | 接近原始纸纹分辨率 |
+
+**侧栏预览条（当前纸纹，纸纹切换时刷新）：**
+
+```rust
+const PREVIEW_W: u32 = 200;
+const PREVIEW_H: u32 = 28;
+
+let index = painter.brush().paper_index;
+let rgba = painter.paper_preview_rgba(PREVIEW_W, PREVIEW_H);
+// rgba.len() == (PREVIEW_W * PREVIEW_H * 4) as usize
+// → 上传到你的 UI（egui::ColorImage、wgpu 纹理、Skia …）
+```
+
+**15 格纸纹选择器（预生成全部缩略图，无需切换笔刷）：**
+
+```rust
+let thumbs: Vec<Vec<u8>> = (0..painter.paper_count())
+    .map(|i| painter.paper_preview_rgba_at(i, 64, 64))
+    .collect();
+```
+
+**GpuPainter** 同样提供 `paper_preview_rgba` / `paper_preview_rgba_at`（CPU 端平铺，无 GPU readback）。绘制仍用 GPU 纸纹采样；预览只是给 UI 看的缩略图。
+
+demo 中的实现见 `src/bin/demo.rs`：`refresh_paper_preview` 在 `paper_index` 变化时调用 `paper_preview_rgba(200, 28)`，点击预览条调用 `next_paper()`。
 
 ### GPU 后端（可选）
 
@@ -115,7 +162,7 @@ fn main() -> paint_replica::Result<()> {
 | `GpuContext` | 共享 wgpu device / queue |
 | `GpuCanvas` | GPU RGBA storage 纹理 |
 
-额外方法：`begin_batch()` / `end_batch()`、`flush()`、`canvas_texture_view()`（供 egui 原生纹理注册）、`pending_dispatch_count()`。
+额外方法：`begin_batch()` / `end_batch()`、`flush()`、`canvas_texture_view()`（供 egui 原生纹理注册）、`pending_dispatch_count()`、`paper_preview_rgba_at()`。
 
 GPU 离屏示例与 benchmark：
 

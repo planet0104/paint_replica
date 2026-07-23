@@ -71,6 +71,19 @@ fn rgba_to_color_image(width: u32, height: u32, rgba: &[u8]) -> egui::ColorImage
     }
 }
 
+/// 调用 `paper_preview_rgba_at` 生成侧栏纸纹预览条纹理。
+#[cfg(not(feature = "gpu"))]
+fn paper_strip_color_image(painter: &Painter, paper_index: usize) -> egui::ColorImage {
+    let rgba = painter.paper_preview_rgba_at(paper_index, PAPER_PREVIEW_W, PAPER_PREVIEW_H);
+    rgba_to_color_image(PAPER_PREVIEW_W, PAPER_PREVIEW_H, &rgba)
+}
+
+#[cfg(feature = "gpu")]
+fn paper_strip_color_image(painter: &GpuPainter, paper_index: usize) -> egui::ColorImage {
+    let rgba = painter.paper_preview_rgba_at(paper_index, PAPER_PREVIEW_W, PAPER_PREVIEW_H);
+    rgba_to_color_image(PAPER_PREVIEW_W, PAPER_PREVIEW_H, &rgba)
+}
+
 #[cfg(not(feature = "gpu"))]
 struct PaintApp {
     painter: Painter,
@@ -84,6 +97,7 @@ struct PaintApp {
 #[cfg(feature = "gpu")]
 struct PaintApp {
     painter: GpuPainter,
+    render_state: eframe::egui_wgpu::RenderState,
     canvas_texture: egui::TextureId,
     paper_preview: Option<egui::TextureHandle>,
     paper_preview_for: Option<usize>,
@@ -145,9 +159,15 @@ impl PaintApp {
 
 #[cfg(feature = "gpu")]
 impl PaintApp {
-    fn new(painter: GpuPainter, canvas_texture: egui::TextureId, gpu_name: String) -> Self {
+    fn new(
+        painter: GpuPainter,
+        render_state: eframe::egui_wgpu::RenderState,
+        canvas_texture: egui::TextureId,
+        gpu_name: String,
+    ) -> Self {
         Self {
             painter,
+            render_state,
             canvas_texture,
             paper_preview: None,
             paper_preview_for: None,
@@ -183,10 +203,7 @@ impl PaintApp {
         if self.paper_preview_for == Some(index) {
             return;
         }
-        let rgba = self
-            .painter
-            .paper_preview_rgba(PAPER_PREVIEW_W, PAPER_PREVIEW_H);
-        let image = rgba_to_color_image(PAPER_PREVIEW_W, PAPER_PREVIEW_H, &rgba);
+        let image = paper_strip_color_image(&self.painter, index);
         match &mut self.paper_preview {
             Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
             None => {
@@ -241,6 +258,17 @@ impl PaintApp {
 }
 
 impl eframe::App for PaintApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(feature = "gpu")]
+        {
+            let _ = self.painter.flush();
+            self.render_state
+                .renderer
+                .write()
+                .free_texture(&self.canvas_texture);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.refresh_paper_preview(ctx);
 
@@ -367,7 +395,12 @@ fn main() -> eframe::Result<()> {
                     painter.canvas_texture_view(),
                     wgpu::FilterMode::Nearest,
                 );
-                return Ok(Box::new(PaintApp::new(painter, canvas_texture, gpu_name)));
+                return Ok(Box::new(PaintApp::new(
+                    painter,
+                    render_state.clone(),
+                    canvas_texture,
+                    gpu_name,
+                )));
             }
 
             #[cfg(not(feature = "gpu"))]
