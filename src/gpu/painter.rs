@@ -54,6 +54,8 @@ pub struct GpuPainter {
     batch_depth: u32,
     last_dispatch_count: usize,
     error_pipeline: Option<ErrorPipeline>,
+    /// 画布快照（用于增量加笔：restore + 画一笔 + eval）
+    canvas_snapshot: Option<wgpu::Texture>,
 }
 
 impl GpuPainter {
@@ -93,6 +95,7 @@ impl GpuPainter {
             batch_depth: 0,
             last_dispatch_count: 0,
             error_pipeline: None,
+            canvas_snapshot: None,
         })
     }
 
@@ -281,6 +284,92 @@ impl GpuPainter {
         let _ = self.flush();
         self.canvas
             .read_rgba(&self.context.device, &self.context.queue)
+    }
+
+    /// 将当前画布复制到内部快照（需先 flush 完成绘制）。
+    pub fn snapshot_canvas(&mut self) -> Result<()> {
+        let _ = self.flush();
+        self.ensure_canvas_snapshot()?;
+        Self::copy_texture(
+            &self.context.device,
+            &self.context.queue,
+            &self.canvas.texture,
+            self.canvas_snapshot.as_ref().unwrap(),
+            self.canvas.width,
+            self.canvas.height,
+        );
+        Ok(())
+    }
+
+    /// 从内部快照恢复画布（用于增量加笔评估）。
+    pub fn restore_canvas(&mut self) -> Result<()> {
+        let snapshot = self.canvas_snapshot.as_ref().ok_or_else(|| {
+            Error::Gpu("canvas snapshot missing; call snapshot_canvas first".into())
+        })?;
+        Self::copy_texture(
+            &self.context.device,
+            &self.context.queue,
+            snapshot,
+            &self.canvas.texture,
+            self.canvas.width,
+            self.canvas.height,
+        );
+        Ok(())
+    }
+
+    fn ensure_canvas_snapshot(&mut self) -> Result<()> {
+        if self.canvas_snapshot.is_some() {
+            return Ok(());
+        }
+        let tex = self.context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu_canvas_snapshot"),
+            size: wgpu::Extent3d {
+                width: self.canvas.width,
+                height: self.canvas.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.canvas_snapshot = Some(tex);
+        Ok(())
+    }
+
+    fn copy_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_canvas_copy"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: dst,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
     }
 
     /// Upload target RGB and per-pixel guide buffers for GPU-side weighted SAD.
