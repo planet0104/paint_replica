@@ -4,7 +4,13 @@ struct ErrorParams {
     gen: u32,
     edge_phase_gens: u32,
     partial_cols: u32,
-    _pad: u32,
+    partial_count: u32,
+    bbox_x0: u32,
+    bbox_y0: u32,
+    bbox_w: u32,
+    bbox_h: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: ErrorParams;
@@ -49,9 +55,10 @@ fn error_main(
     let local_idx = lid.y * 8u + lid.x;
     var contrib = 0u;
 
-    let x = gid.x;
-    let y = gid.y;
-    if x < params.canvas_w && y < params.canvas_h {
+    // gid 是相对包围盒起点的局部坐标；bbox_x0/y0 为 0、bbox_w/h 为整幅画布时退化为全画布计算
+    let x = params.bbox_x0 + gid.x;
+    let y = params.bbox_y0 + gid.y;
+    if gid.x < params.bbox_w && gid.y < params.bbox_h && x < params.canvas_w && y < params.canvas_h {
         let pixel_idx = y * params.canvas_w + x;
         let factor = pixel_error_factor(pixel_idx);
         if factor > 0.0 {
@@ -86,7 +93,9 @@ fn error_main(
 @compute @workgroup_size(256, 1, 1)
 fn reduce_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum = 0u;
-    let count = arrayLength(&partial_sums);
+    // 只累加本次 dispatch 实际写入的 partial_sums 前缀，避免包围盒较小时把
+    // 缓冲区里其它候选/上一次全画布计算残留的脏数据也加进来
+    let count = min(params.partial_count, arrayLength(&partial_sums));
     for (var i = gid.x; i < count; i += 256u) {
         sum += partial_sums[i];
     }

@@ -35,7 +35,7 @@ pub use painter::{Brush, Painter, Rgb};
 pub mod gpu;
 
 #[cfg(feature = "gpu")]
-pub use gpu::{GpuCanvas, GpuContext, GpuPainter, GPU_REQUIRED_FEATURES};
+pub use gpu::{ErrorBbox, GpuCanvas, GpuContext, GpuPainter, GPU_REQUIRED_FEATURES};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

@@ -2,7 +2,7 @@ use crate::assets::{AssetLibrary, ToolKind};
 use crate::canvas::Point;
 use crate::gpu::canvas::GpuCanvas;
 use crate::gpu::context::GpuContext;
-use crate::gpu::error_pipeline::ErrorPipeline;
+use crate::gpu::error_pipeline::{ErrorBbox, ErrorPipeline};
 use crate::gpu::pipeline::{
     BatchParams, GpuStrokeRecord, StrokePipeline, MAX_BATCH_PIXELS, MAX_STROKES_PER_DISPATCH,
 };
@@ -56,6 +56,8 @@ pub struct GpuPainter {
     error_pipeline: Option<ErrorPipeline>,
     /// 画布快照（用于增量加笔：restore + 画一笔 + eval）
     canvas_snapshot: Option<wgpu::Texture>,
+    /// 最近一次 flush 的单笔包围盒（像素坐标，用于限定误差计算范围）
+    last_stroke_bbox: Option<(u32, u32, u32, u32)>,
 }
 
 impl GpuPainter {
@@ -96,6 +98,7 @@ impl GpuPainter {
             last_dispatch_count: 0,
             error_pipeline: None,
             canvas_snapshot: None,
+            last_stroke_bbox: None,
         })
     }
 
@@ -422,6 +425,78 @@ impl GpuPainter {
         )
     }
 
+    /// 提交一次误差计算但不等待结果，返回待读取的 handle。
+    /// 用于连续攒批多个候选评估，最后统一调用 `collect_weighted_errors`，
+    /// 把 N 次阻塞的 CPU/GPU 同步压缩成 1 次，是评估大量候选笔画时的关键优化。
+    pub fn weighted_error_async(&mut self, gen: u64, edge_phase_gens: u64) -> Result<wgpu::Buffer> {
+        let _ = self.flush();
+        let pipeline = self.error_pipeline.as_ref().ok_or_else(|| {
+            Error::Gpu(
+                "weighted error reference not configured; call set_weighted_error_reference"
+                    .into(),
+            )
+        })?;
+        Ok(pipeline.dispatch_async(
+            &self.context.device,
+            &self.context.queue,
+            self.canvas.width,
+            self.canvas.height,
+            gen,
+            edge_phase_gens,
+        ))
+    }
+
+    /// 批量收集 `weighted_error_async` 产生的结果（一次 poll，而非逐个阻塞等待）。
+    pub fn collect_weighted_errors(&self, buffers: Vec<wgpu::Buffer>) -> Result<Vec<u64>> {
+        ErrorPipeline::collect_results(&self.context.device, buffers)
+    }
+
+    /// 最近一次入队笔画的像素包围盒（用于把误差计算限定到笔画影响范围内）。
+    pub fn last_stroke_bbox(&self) -> Option<(u32, u32, u32, u32)> {
+        self.last_stroke_bbox
+    }
+
+    /// 按当前画笔几何计算给定端点的像素包围盒，不入队/不绘制。
+    /// 用于在画笔画之前先知道其影响范围，以便对"画之前"的画布状态做同样区域的误差计算。
+    pub fn stroke_bbox_for(&self, from: Point, to: Point) -> (u32, u32, u32, u32) {
+        let (x0, y0, w, h) = stroke_bbox(
+            from,
+            to,
+            self.geom.half_w,
+            self.geom.half_h,
+            self.canvas.width,
+            self.canvas.height,
+        );
+        (x0.max(0.0) as u32, y0.max(0.0) as u32, w, h)
+    }
+
+    /// 与 `weighted_error_async` 相同，但只在 `bbox` 范围内计算误差（不等待）。
+    /// 笔画通常远小于整幅画布，限定范围能大幅减少每个候选实际要算的像素数。
+    pub fn weighted_error_bbox_async(
+        &mut self,
+        bbox: (u32, u32, u32, u32),
+        gen: u64,
+        edge_phase_gens: u64,
+    ) -> Result<wgpu::Buffer> {
+        let _ = self.flush();
+        let pipeline = self.error_pipeline.as_ref().ok_or_else(|| {
+            Error::Gpu(
+                "weighted error reference not configured; call set_weighted_error_reference"
+                    .into(),
+            )
+        })?;
+        let (x0, y0, w, h) = bbox;
+        Ok(pipeline.dispatch_bbox_async(
+            &self.context.device,
+            &self.context.queue,
+            self.canvas.width,
+            self.canvas.height,
+            ErrorBbox { x0, y0, w, h },
+            gen,
+            edge_phase_gens,
+        ))
+    }
+
     fn enqueue_stroke(&mut self, from: Point, to: Point) {
         let dx = to.x - from.x;
         let dy = to.y - from.y;
@@ -440,6 +515,7 @@ impl GpuPainter {
             self.canvas.width,
             self.canvas.height,
         );
+        self.last_stroke_bbox = Some((bbox_x0.max(0.0) as u32, bbox_y0.max(0.0) as u32, bbox_w, bbox_h));
 
         self.pending.push(PendingStroke {
             from: [from.x, from.y],

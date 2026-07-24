@@ -3,6 +3,15 @@ use crate::{Error, Result};
 
 const ERROR_UNIFORM_SIZE: u64 = 256;
 
+/// 像素包围盒（[x0, x0+w) x [y0, y0+h)），用于把误差计算限定在笔画实际影响的区域内。
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorBbox {
+    pub x0: u32,
+    pub y0: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ErrorParams {
@@ -11,7 +20,13 @@ pub struct ErrorParams {
     pub gen: u32,
     pub edge_phase_gens: u32,
     pub partial_cols: u32,
-    pub _pad: u32,
+    pub partial_count: u32,
+    pub bbox_x0: u32,
+    pub bbox_y0: u32,
+    pub bbox_w: u32,
+    pub bbox_h: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
 
 pub struct ErrorPipeline {
@@ -201,30 +216,11 @@ impl ErrorPipeline {
         })
     }
 
-    pub fn dispatch(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        gen: u64,
-        edge_phase_gens: u64,
-    ) -> Result<u64> {
-        let partial_cols = width.div_ceil(8);
-        let params = ErrorParams {
-            canvas_w: width,
-            canvas_h: height,
-            gen: gen.min(u32::MAX as u64) as u32,
-            edge_phase_gens: edge_phase_gens.min(u32::MAX as u64) as u32,
-            partial_cols,
-            _pad: 0,
-        };
-        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("weighted_error"),
-        });
-
+    /// 录制误差计算（error + reduce）两个 compute pass，写入内部共享的 `result_buffer`。
+    /// dispatch 网格大小按 bbox 而非整幅画布计算，笔画包围盒越小，实际计算量越少。
+    fn record_compute(&self, encoder: &mut wgpu::CommandEncoder, bbox: ErrorBbox) {
+        let cols = bbox.w.div_ceil(8).max(1);
+        let rows = bbox.h.div_ceil(8).max(1);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("error_pass"),
@@ -232,9 +228,8 @@ impl ErrorPipeline {
             });
             pass.set_pipeline(&self.error_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.dispatch_workgroups(partial_cols, height.div_ceil(8), 1);
+            pass.dispatch_workgroups(cols, rows, 1);
         }
-
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("error_reduce_pass"),
@@ -244,7 +239,55 @@ impl ErrorPipeline {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
+    }
 
+    fn write_params(
+        &self,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        bbox: ErrorBbox,
+        gen: u64,
+        edge_phase_gens: u64,
+    ) {
+        let cols = bbox.w.div_ceil(8).max(1);
+        let rows = bbox.h.div_ceil(8).max(1);
+        let params = ErrorParams {
+            canvas_w: width,
+            canvas_h: height,
+            gen: gen.min(u32::MAX as u64) as u32,
+            edge_phase_gens: edge_phase_gens.min(u32::MAX as u64) as u32,
+            partial_cols: cols,
+            partial_count: cols * rows,
+            bbox_x0: bbox.x0,
+            bbox_y0: bbox.y0,
+            bbox_w: bbox.w,
+            bbox_h: bbox.h,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
+    }
+
+    /// 单次同步误差计算（整幅画布）：提交 + 阻塞等待 GPU 完成 + 读回。
+    /// 逐个候选调用会产生大量 CPU/GPU 同步往返，评估大批候选时请改用
+    /// `dispatch_bbox_async` + `collect_results` 攒批读回，并尽量限定到笔画包围盒。
+    pub fn dispatch(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        gen: u64,
+        edge_phase_gens: u64,
+    ) -> Result<u64> {
+        let bbox = ErrorBbox { x0: 0, y0: 0, w: width, h: height };
+        self.write_params(queue, width, height, bbox, gen, edge_phase_gens);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("weighted_error"),
+        });
+        self.record_compute(&mut encoder, bbox);
         queue.submit(Some(encoder.finish()));
 
         let mut copy_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -269,6 +312,78 @@ impl ErrorPipeline {
         drop(mapped);
         self.readback_buffer.unmap();
         Ok(value as u64)
+    }
+
+    /// 提交一次误差计算（限定在 `bbox` 内，笔画越小算得越少），把结果拷贝到一个新分配的
+    /// readback buffer，但不等待、不 map。用于攒批评估：连续调用多次后，用 `collect_results`
+    /// 一次性 poll + 读回全部结果，把 N 次阻塞同步压缩成 1 次。
+    pub fn dispatch_bbox_async(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        bbox: ErrorBbox,
+        gen: u64,
+        edge_phase_gens: u64,
+    ) -> wgpu::Buffer {
+        self.write_params(queue, width, height, bbox, gen, edge_phase_gens);
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("error_readback_batch"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("weighted_error_async"),
+        });
+        self.record_compute(&mut encoder, bbox);
+        encoder.copy_buffer_to_buffer(&self.result_buffer, 0, &readback, 0, 4);
+        queue.submit(Some(encoder.finish()));
+        readback
+    }
+
+    /// 整幅画布版本的 `dispatch_bbox_async`（向后兼容，等价于 bbox = 全画布）。
+    pub fn dispatch_async(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        gen: u64,
+        edge_phase_gens: u64,
+    ) -> wgpu::Buffer {
+        let bbox = ErrorBbox { x0: 0, y0: 0, w: width, h: height };
+        self.dispatch_bbox_async(device, queue, width, height, bbox, gen, edge_phase_gens)
+    }
+
+    /// 批量收集 `dispatch_async` 产生的 readback buffer：所有 buffer 一次性 map_async，
+    /// 再仅调用一次 `device.poll(Wait)`，而不是每个都单独阻塞等待。
+    pub fn collect_results(device: &wgpu::Device, buffers: Vec<wgpu::Buffer>) -> Result<Vec<u64>> {
+        let mut receivers = Vec::with_capacity(buffers.len());
+        for buf in &buffers {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            buf.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            receivers.push(receiver);
+        }
+        device.poll(wgpu::Maintain::Wait);
+
+        let mut out = Vec::with_capacity(buffers.len());
+        for (buf, receiver) in buffers.iter().zip(receivers) {
+            receiver
+                .recv()
+                .map_err(|_| Error::Gpu("error readback channel closed".into()))?
+                .map_err(|e| Error::Gpu(e.to_string()))?;
+            let mapped = buf.slice(..).get_mapped_range();
+            out.push(bytemuck::pod_read_unaligned::<u32>(&mapped[..4]) as u64);
+            drop(mapped);
+            buf.unmap();
+        }
+        Ok(out)
     }
 }
 
@@ -388,6 +503,49 @@ mod tests {
             label: Some("error_shader_test"),
             source: wgpu::ShaderSource::Wgsl(include_str!("error.wgsl").into()),
         });
+    }
+
+    #[test]
+    fn bbox_error_matches_full_canvas() {
+        let ctx = GpuContext::new().expect("context");
+        let canvas = GpuCanvas::new(&ctx.device, 32, 32);
+        canvas.clear_white(&ctx.queue);
+
+        let pixel_count = 32 * 32;
+        // target 全黑，canvas 全白：每像素 SAD = 255*3 = 765，权重全 1，无边缘加权
+        let target_rgb = vec![0u8; pixel_count * 3];
+        let weights = vec![1u8; pixel_count];
+        let edge = vec![0f32; pixel_count];
+
+        let pipeline = ErrorPipeline::new(
+            &ctx.device,
+            &ctx.queue,
+            &canvas.view,
+            32,
+            32,
+            &target_rgb,
+            &weights,
+            &edge,
+        )
+        .expect("pipeline");
+
+        let full = pipeline
+            .dispatch(&ctx.device, &ctx.queue, 32, 32, 0, 0)
+            .expect("full dispatch");
+        assert_eq!(full, 765 * pixel_count as u64);
+
+        // 只算左上 8x8 区域，应等于该子区域像素数 * 765
+        let buf = pipeline.dispatch_bbox_async(
+            &ctx.device,
+            &ctx.queue,
+            32,
+            32,
+            ErrorBbox { x0: 0, y0: 0, w: 8, h: 8 },
+            0,
+            0,
+        );
+        let results = ErrorPipeline::collect_results(&ctx.device, vec![buf]).expect("collect");
+        assert_eq!(results[0], 765 * 64u64);
     }
 
     #[test]
